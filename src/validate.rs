@@ -11,7 +11,6 @@ use clap::Parser;
 use colored::Colorize;
 use exitcode::ExitCode;
 use vector_lib::enrichment::{Case, IndexHandle, TableRegistry};
-use vector_vrl_metrics::MetricsStorage;
 use vrl::value::ObjectMap;
 
 use crate::{
@@ -321,7 +320,8 @@ fn validate_transforms(config: &Config, fmt: &mut Formatter) -> bool {
             key: Some(key.clone()),
             globals: config.global.clone(),
             enrichment_tables: enrichment_tables.clone(),
-            metrics_storage: MetricsStorage::default(),
+            // The same storage the schema phase compiles with, so the cached program is reused.
+            metrics_storage: topology::builder::METRICS_STORAGE.clone(),
             merged_schema_definition,
             schema: config.schema,
             ..Default::default()
@@ -617,5 +617,35 @@ impl Formatter {
         {
             print!("{}", print.as_ref());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        config::ConfigBuilder,
+        test_util::mock::{basic_sink, basic_source},
+        transforms::remap::{RemapConfig, test_support::compile_count},
+    };
+
+    fn remap(source: &str) -> RemapConfig {
+        toml::from_str(&format!("source = '''{source}'''")).unwrap()
+    }
+
+    #[test]
+    fn validating_transforms_compiles_each_program_once() {
+        let first = ".validate_once_a = 1";
+        let second = ".validate_once_b = 2";
+        let mut builder = ConfigBuilder::default();
+        builder.add_source("in", basic_source().1);
+        builder.add_transform("a", &["in"], remap(first));
+        builder.add_transform("b", &["a"], remap(second));
+        builder.add_sink("out", &["b"], basic_sink(1).1);
+        let config = builder.build().unwrap();
+
+        assert!(validate_transforms(&config, &mut Formatter::new(false)));
+        assert_eq!(compile_count(first), 1);
+        assert_eq!(compile_count(second), 1);
     }
 }

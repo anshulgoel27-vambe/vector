@@ -46,6 +46,30 @@ use crate::{
 };
 
 const DROPPED: &str = "dropped";
+
+/// Counts VRL compilations per program source so tests can assert that a program is compiled once.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::{
+        collections::HashMap,
+        sync::{LazyLock, Mutex},
+    };
+
+    static COMPILES: LazyLock<Mutex<HashMap<String, usize>>> = LazyLock::new(Mutex::default);
+
+    pub(super) fn record_compile(source: &str) {
+        *COMPILES
+            .lock()
+            .unwrap()
+            .entry(source.to_string())
+            .or_default() += 1;
+    }
+
+    /// Number of times the program with this exact source text has been compiled.
+    pub(crate) fn compile_count(source: &str) -> usize {
+        COMPILES.lock().unwrap().get(source).copied().unwrap_or(0)
+    }
+}
 type CacheKey = (TableRegistry, schema::Definition, MetricsStorage);
 type CacheValue = (Program, String, MeaningList);
 
@@ -225,6 +249,9 @@ impl RemapConfig {
         config.set_custom(enrichment_tables.clone());
         config.set_custom(metrics_storage.clone());
         config.set_custom(MeaningList::default());
+
+        #[cfg(test)]
+        test_support::record_compile(&source);
 
         let res = compile_vrl(&source, &vector_vrl_functions::all(), &state, config)
             .map_err(|diagnostics| format_vrl_diagnostics(&source, diagnostics))
