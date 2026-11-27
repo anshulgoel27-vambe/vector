@@ -627,51 +627,54 @@ impl<'a> Builder<'a> {
         }
 
         for (_, mut keys) in by_level {
-            if keys.len() < 2 {
-                continue;
-            }
             // Deterministic assignment, independent of hash order.
             keys.sort();
             let next = AtomicUsize::new(0);
+            let worker = || {
+                let mut definition_cache = HashMap::default();
+                loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(key) = keys.get(index) else { break };
+                    let Some(transform) = self.config.transform(key) else {
+                        continue;
+                    };
+                    let Ok(input_definitions) = schema::input_definitions(
+                        &transform.inputs,
+                        self.config,
+                        enrichment_tables,
+                        &mut definition_cache,
+                    ) else {
+                        continue;
+                    };
+                    let merged_definition: Definition = input_definitions
+                        .iter()
+                        .map(|(_output_id, definition)| definition.clone())
+                        .reduce(Definition::merge)
+                        .unwrap_or_else(Definition::any);
+                    let context = TransformContext {
+                        key: Some((*key).clone()),
+                        globals: self.config.global.clone(),
+                        enrichment_tables: enrichment_tables.clone(),
+                        metrics_storage: METRICS_STORAGE.clone(),
+                        merged_schema_definition: merged_definition,
+                        schema: self.config.schema,
+                        ..Default::default()
+                    };
+                    transform.inner.precompute(&context, &input_definitions);
+                }
+            };
+            // A level with a single transform runs here, which also keeps the compile of a lone
+            // upstream remap from being repeated by the workers of the next level.
+            if keys.len() < 2 {
+                worker();
+                continue;
+            }
             std::thread::scope(|scope| {
                 for _ in 0..workers.min(keys.len()) {
-                    let worker = || {
-                        let mut definition_cache = HashMap::default();
-                        loop {
-                            let index = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(key) = keys.get(index) else { break };
-                            let Some(transform) = self.config.transform(key) else {
-                                continue;
-                            };
-                            let Ok(input_definitions) = schema::input_definitions(
-                                &transform.inputs,
-                                self.config,
-                                enrichment_tables,
-                                &mut definition_cache,
-                            ) else {
-                                continue;
-                            };
-                            let merged_definition: Definition = input_definitions
-                                .iter()
-                                .map(|(_output_id, definition)| definition.clone())
-                                .reduce(Definition::merge)
-                                .unwrap_or_else(Definition::any);
-                            let context = TransformContext {
-                                key: Some((*key).clone()),
-                                globals: self.config.global.clone(),
-                                enrichment_tables: enrichment_tables.clone(),
-                                metrics_storage: METRICS_STORAGE.clone(),
-                                merged_schema_definition: merged_definition,
-                                schema: self.config.schema,
-                                ..Default::default()
-                            };
-                            transform.inner.precompute(&context, &input_definitions);
-                        }
-                    };
                     std::thread::Builder::new()
                         .name("vector-transform-build".to_string())
                         .stack_size(stack_size)
-                        .spawn_scoped(scope, worker)
+                        .spawn_scoped(scope, &worker)
                         .expect("failed to spawn transform build thread");
                 }
             });

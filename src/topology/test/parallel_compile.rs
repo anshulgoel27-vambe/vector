@@ -113,3 +113,26 @@ async fn deeply_nested_programs_compile_on_worker_threads() {
     let pieces = build(&config, 4).await.unwrap();
     assert!(shape(&pieces).0.contains("r3"));
 }
+
+/// Several transforms fed by one remap must not each compile that upstream remap concurrently.
+#[tokio::test]
+async fn shared_upstream_is_compiled_once() {
+    let upstream = ".shared_upstream = true";
+    let mut builder = ConfigBuilder::default();
+    builder.add_source("in", basic_source().1);
+    builder.add_transform("up", &["in"], remap(upstream));
+    for t in 0..8 {
+        builder.add_transform(
+            format!("down{t}"),
+            &["up"],
+            remap(&format!(".shared_down = {t}")),
+        );
+        builder.add_sink(format!("out{t}"), &[&format!("down{t}")], basic_sink(1).1);
+    }
+    let config = builder.build().unwrap();
+    build(&config, 8).await.unwrap();
+    assert_eq!(
+        crate::transforms::remap::test_support::compile_count(upstream),
+        1
+    );
+}
