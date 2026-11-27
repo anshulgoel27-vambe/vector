@@ -695,7 +695,7 @@ impl<'a> Builder<'a> {
                     std::thread::Builder::new()
                         .name("vector-transform-build".to_string())
                         .stack_size(stack_size)
-                        .spawn_scoped(scope, &worker)
+                        .spawn_scoped(scope, worker)
                         .expect("failed to spawn transform build thread");
                 }
             });

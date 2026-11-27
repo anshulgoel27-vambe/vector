@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
     path::Path,
     time::Duration,
 };
@@ -116,7 +117,7 @@ async fn deeply_nested_programs_compile_on_worker_threads() {
     const DEPTH: usize = 300;
     let mut program = String::from("if .x == \"v0\" { .y = 0 }");
     for i in 1..DEPTH {
-        program.push_str(&format!(" else if .x == \"v{i}\" {{ .y = {i} }}"));
+        write!(program, " else if .x == \"v{i}\" {{ .y = {i} }}").unwrap();
     }
 
     let mut builder = ConfigBuilder::default();
