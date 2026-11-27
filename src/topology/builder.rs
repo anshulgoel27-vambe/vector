@@ -143,6 +143,19 @@ fn compile_parallelism() -> usize {
         })
 }
 
+/// Stack size of the precompile workers. Compiling VRL recurses deeply on long `else if` ladders and
+/// used to run on the main thread (8 MiB), whereas spawned threads default to 2 MiB.
+/// Override with `VECTOR_TRANSFORM_BUILD_STACK_SIZE_MIB`.
+fn compile_stack_size() -> usize {
+    const DEFAULT_MIB: usize = 16;
+    std::env::var("VECTOR_TRANSFORM_BUILD_STACK_SIZE_MIB")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(DEFAULT_MIB)
+        .saturating_mul(1024 * 1024)
+}
+
 /// Dependency depth of a transform among transforms (a transform fed only by sources is 0).
 /// Records the level of the transform and of every transform upstream of it.
 fn transform_level(
@@ -595,6 +608,7 @@ impl<'a> Builder<'a> {
         if workers < 2 {
             return;
         }
+        let stack_size = compile_stack_size();
 
         // The new transforms, plus the transforms they are fed by.
         let mut levels: HashMap<ComponentKey, usize> = HashMap::new();
@@ -621,7 +635,7 @@ impl<'a> Builder<'a> {
             let next = AtomicUsize::new(0);
             std::thread::scope(|scope| {
                 for _ in 0..workers.min(keys.len()) {
-                    scope.spawn(|| {
+                    let worker = || {
                         let mut definition_cache = HashMap::default();
                         loop {
                             let index = next.fetch_add(1, Ordering::Relaxed);
@@ -653,7 +667,12 @@ impl<'a> Builder<'a> {
                             };
                             transform.inner.precompute(&context, &input_definitions);
                         }
-                    });
+                    };
+                    std::thread::Builder::new()
+                        .name("vector-transform-build".to_string())
+                        .stack_size(stack_size)
+                        .spawn_scoped(scope, worker)
+                        .expect("failed to spawn transform build thread");
                 }
             });
         }

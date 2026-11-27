@@ -91,3 +91,25 @@ async fn single_compile_error_among_many_is_reported() {
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert!(errors[0].contains("c7_b"), "{errors:?}");
 }
+
+/// A long `if / else if` ladder recurses deeply in the VRL compiler. The workers of the pre-pass
+/// must have a stack at least as large as the main thread the compile used to run on. Unoptimised
+/// test builds use far bigger frames than release (where 1500 levels fit), hence the lower depth.
+#[tokio::test]
+async fn deeply_nested_programs_compile_on_worker_threads() {
+    const DEPTH: usize = 300;
+    let mut program = String::from("if .x == \"v0\" { .y = 0 }");
+    for i in 1..DEPTH {
+        program.push_str(&format!(" else if .x == \"v{i}\" {{ .y = {i} }}"));
+    }
+
+    let mut builder = ConfigBuilder::default();
+    builder.add_source("in", basic_source().1);
+    for t in 0..4 {
+        builder.add_transform(format!("r{t}"), &["in"], remap(&program));
+        builder.add_sink(format!("out{t}"), &[&format!("r{t}")], basic_sink(1).1);
+    }
+    let config = builder.build().unwrap();
+    let pieces = build(&config, 4).await.unwrap();
+    assert!(shape(&pieces).0.contains("r3"));
+}
