@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap, HashSet},
     future::ready,
     num::NonZeroUsize,
     sync::{
@@ -77,7 +77,8 @@ static ENRICHMENT_TABLES: LazyLock<vector_lib::enrichment::TableRegistry> =
 // `TableRegistry::load` and `finish_load` are separate operations on a process-global registry.
 // Keep topology builds and enrichment-table reloads from interleaving that transition.
 static ENRICHMENT_TABLES_LOAD_LOCK: LazyLock<AsyncMutex<()>> = LazyLock::new(AsyncMutex::default);
-static METRICS_STORAGE: LazyLock<MetricsStorage> = LazyLock::new(MetricsStorage::default);
+pub(crate) static METRICS_STORAGE: LazyLock<MetricsStorage> =
+    LazyLock::new(MetricsStorage::default);
 
 // Resolved once at startup in `crate::app::build_runtime`, together with `chunk_size_events`. `0`
 // means startup didn't run (e.g. tests that bypass it), in which case the getters fall back to the
@@ -130,6 +131,47 @@ static TRANSFORM_CONCURRENCY_LIMIT: LazyLock<usize> = LazyLock::new(|| {
 
 const INTERNAL_SOURCES: [&str; 2] = ["internal_logs", "internal_metrics"];
 
+/// Number of threads used to precompile transforms. Defaults to the available parallelism and
+/// can be overridden with `VECTOR_TRANSFORM_BUILD_THREADS`; `1` disables the parallel pre-pass.
+fn compile_parallelism() -> usize {
+    std::env::var("VECTOR_TRANSFORM_BUILD_THREADS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+        })
+}
+
+/// Dependency depth of a transform among transforms (a transform fed only by sources is 0).
+/// Records the level of the transform and of every transform upstream of it.
+fn transform_level(
+    config: &super::Config,
+    key: &ComponentKey,
+    levels: &mut HashMap<ComponentKey, usize>,
+    visiting: &mut HashSet<ComponentKey>,
+) -> usize {
+    if let Some(level) = levels.get(key) {
+        return *level;
+    }
+    if !visiting.insert(key.clone()) {
+        // A cycle is rejected by validation; do not recurse forever regardless.
+        return 0;
+    }
+    let level = config.transform(key).map_or(0, |transform| {
+        transform
+            .inputs
+            .iter()
+            .filter(|input| config.transform(&input.component).is_some())
+            .map(|input| transform_level(config, &input.component, levels, visiting) + 1)
+            .max()
+            .unwrap_or(0)
+    });
+    visiting.remove(key);
+    levels.insert(key.clone(), level);
+    level
+}
+
 struct Builder<'a> {
     config: &'a super::Config,
     diff: &'a ConfigDiff,
@@ -145,6 +187,7 @@ struct Builder<'a> {
     extra_context: ExtraContext,
     utilization_emitter: Option<UtilizationEmitter>,
     utilization_registry: UtilizationRegistry,
+    compile_threads: Option<usize>,
 }
 
 impl<'a> Builder<'a> {
@@ -178,6 +221,7 @@ impl<'a> Builder<'a> {
             extra_context,
             utilization_emitter: emitter,
             utilization_registry: registry,
+            compile_threads: None,
         }
     }
 
@@ -504,6 +548,8 @@ impl<'a> Builder<'a> {
         &mut self,
         enrichment_tables: &vector_lib::enrichment::TableRegistry,
     ) {
+        self.precompute_transforms(enrichment_tables);
+
         let mut definition_cache = HashMap::default();
 
         for (key, transform) in self
@@ -535,6 +581,81 @@ impl<'a> Builder<'a> {
             self.build_instrumented_transform(key, transform, enrichment_tables, input_definitions)
                 .instrument(span)
                 .await;
+        }
+    }
+
+    /// Runs the expensive, cacheable part of building the new transforms (compiling VRL programs)
+    /// across several threads. The results land in the per-transform caches and are picked up by
+    /// the sequential build below, so errors, warnings and their order are unchanged.
+    ///
+    /// Transforms are processed in dependency levels because the schema definition a transform
+    /// is compiled against depends on the output of its upstream transforms.
+    fn precompute_transforms(&self, enrichment_tables: &vector_lib::enrichment::TableRegistry) {
+        let workers = self.compile_threads.unwrap_or_else(compile_parallelism);
+        if workers < 2 {
+            return;
+        }
+
+        // The new transforms, plus the transforms they are fed by.
+        let mut levels: HashMap<ComponentKey, usize> = HashMap::new();
+        let mut visiting = HashSet::new();
+        for (key, _) in self
+            .config
+            .transforms()
+            .filter(|(key, _)| self.diff.transforms.contains_new(key))
+        {
+            transform_level(self.config, key, &mut levels, &mut visiting);
+        }
+
+        let mut by_level: BTreeMap<usize, Vec<&ComponentKey>> = BTreeMap::new();
+        for (key, level) in &levels {
+            by_level.entry(*level).or_default().push(key);
+        }
+
+        for (_, mut keys) in by_level {
+            if keys.len() < 2 {
+                continue;
+            }
+            // Deterministic assignment, independent of hash order.
+            keys.sort();
+            let next = AtomicUsize::new(0);
+            std::thread::scope(|scope| {
+                for _ in 0..workers.min(keys.len()) {
+                    scope.spawn(|| {
+                        let mut definition_cache = HashMap::default();
+                        loop {
+                            let index = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(key) = keys.get(index) else { break };
+                            let Some(transform) = self.config.transform(key) else {
+                                continue;
+                            };
+                            let Ok(input_definitions) = schema::input_definitions(
+                                &transform.inputs,
+                                self.config,
+                                enrichment_tables,
+                                &mut definition_cache,
+                            ) else {
+                                continue;
+                            };
+                            let merged_definition: Definition = input_definitions
+                                .iter()
+                                .map(|(_output_id, definition)| definition.clone())
+                                .reduce(Definition::merge)
+                                .unwrap_or_else(Definition::any);
+                            let context = TransformContext {
+                                key: Some((*key).clone()),
+                                globals: self.config.global.clone(),
+                                enrichment_tables: enrichment_tables.clone(),
+                                metrics_storage: METRICS_STORAGE.clone(),
+                                merged_schema_definition: merged_definition,
+                                schema: self.config.schema,
+                                ..Default::default()
+                            };
+                            transform.inner.precompute(&context, &input_definitions);
+                        }
+                    });
+                }
+            });
         }
     }
 
@@ -1138,6 +1259,7 @@ pub struct TopologyPiecesBuilder<'a> {
     buffers: HashMap<ComponentKey, BuiltBuffer>,
     extra_context: ExtraContext,
     utilization_registry: Option<UtilizationRegistry>,
+    compile_threads: Option<usize>,
 }
 
 impl<'a> TopologyPiecesBuilder<'a> {
@@ -1150,7 +1272,16 @@ impl<'a> TopologyPiecesBuilder<'a> {
             buffers: HashMap::new(),
             extra_context: ExtraContext::default(),
             utilization_registry: None,
+            compile_threads: None,
         }
+    }
+
+    /// Overrides the number of threads used to precompile transforms (default: the
+    /// `VECTOR_TRANSFORM_BUILD_THREADS` environment variable, else the available parallelism).
+    #[must_use]
+    pub const fn with_compile_threads(mut self, threads: usize) -> Self {
+        self.compile_threads = Some(threads);
+        self
     }
 
     /// Sets the buffers for the topology.
@@ -1182,15 +1313,15 @@ impl<'a> TopologyPiecesBuilder<'a> {
     ///
     /// Returns the accumulated errors if any topology component cannot be built.
     pub async fn build(self) -> Result<TopologyPieces, Vec<String>> {
-        Builder::new(
+        let mut builder = Builder::new(
             self.config,
             self.diff,
             self.buffers,
             self.extra_context,
             self.utilization_registry,
-        )
-        .build()
-        .await
+        );
+        builder.compile_threads = self.compile_threads;
+        builder.build().await
     }
 
     /// Builds the topology pieces, logging any errors that occur.

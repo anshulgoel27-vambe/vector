@@ -3,7 +3,7 @@ use std::{
     fs::File,
     io::{self, Read},
     path::PathBuf,
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 use snafu::{ResultExt, Snafu};
@@ -46,7 +46,7 @@ use crate::{
 };
 
 const DROPPED: &str = "dropped";
-type CacheKey = (TableRegistry, schema::Definition);
+type CacheKey = (TableRegistry, schema::Definition, MetricsStorage);
 type CacheValue = (Program, String, MeaningList);
 
 /// Configuration for the `remap` transform.
@@ -188,13 +188,13 @@ impl RemapConfig {
         metrics_storage: MetricsStorage,
         merged_schema_definition: schema::Definition,
     ) -> Result<(Program, String, MeaningList)> {
-        if let Some((_, res)) = self
-            .cache
-            .lock()
-            .expect("Data poisoned")
-            .iter()
-            .find(|v| v.0.0 == enrichment_tables && v.0.1 == merged_schema_definition)
-        {
+        if let Some((_, res)) = self.cache.lock().expect("Data poisoned").iter().find(|v| {
+            // The compiled program captures the registry and the metrics storage, so a result
+            // is only reusable with the very same instances.
+            v.0.0 == enrichment_tables
+                && v.0.1 == merged_schema_definition
+                && Arc::ptr_eq(&v.0.2.cache, &metrics_storage.cache)
+        }) {
             return res.clone().map_err(Into::into);
         }
 
@@ -223,7 +223,7 @@ impl RemapConfig {
         let mut config = CompileConfig::default();
 
         config.set_custom(enrichment_tables.clone());
-        config.set_custom(metrics_storage);
+        config.set_custom(metrics_storage.clone());
         config.set_custom(MeaningList::default());
 
         let res = compile_vrl(&source, &vector_vrl_functions::all(), &state, config)
@@ -236,10 +236,10 @@ impl RemapConfig {
                 )
             });
 
-        self.cache
-            .lock()
-            .expect("Data poisoned")
-            .push(((enrichment_tables, merged_schema_definition), res.clone()));
+        self.cache.lock().expect("Data poisoned").push((
+            (enrichment_tables, merged_schema_definition, metrics_storage),
+            res.clone(),
+        ));
 
         res.map_err(Into::into)
     }
@@ -262,8 +262,9 @@ impl TransformConfig for RemapConfig {
     async fn build(&self, context: &TransformContext) -> Result<Transform> {
         let (transform, warnings) = match self.runtime {
             VrlRuntime::Ast => {
-                // Cloning clears the schema-compilation cache before binding runtime state.
-                let (remap, warnings) = Remap::new_ast(&self.clone(), context)?;
+                // The schema phase (`outputs`) compiles with the same registry, metrics storage and
+                // merged definition, so `compile_vrl_program` reuses that result from the cache.
+                let (remap, warnings) = Remap::new_ast(self, context)?;
                 (Transform::stateful(remap), warnings)
             }
         };
@@ -398,6 +399,16 @@ impl TransformConfig for RemapConfig {
         } else {
             vec![default_output]
         }
+    }
+
+    fn precompute(
+        &self,
+        context: &TransformContext,
+        input_definitions: &[(OutputId, schema::Definition)],
+    ) {
+        // Compiles the program for this exact registry, metrics storage and merged definition,
+        // and caches the result for the later `outputs` and `build` calls.
+        drop(self.outputs(context, input_definitions));
     }
 
     fn enable_concurrency(&self) -> bool {
@@ -2526,5 +2537,46 @@ mod tests {
     #[test]
     fn do_not_emit_metrics_when_errored() {
         assert_no_metrics("parse_key_value!(.message)".to_string());
+    }
+
+    fn cached_programs(config: &RemapConfig) -> usize {
+        config.cache.lock().unwrap().len()
+    }
+
+    #[tokio::test]
+    async fn build_reuses_the_program_compiled_for_the_outputs() {
+        let config = RemapConfig {
+            source: Some(".a = 1".to_string()),
+            ..Default::default()
+        };
+        let context = TransformContext::default();
+        let inputs = [("in".into(), schema::Definition::any())];
+
+        drop(config.outputs(&context, &inputs));
+        assert_eq!(cached_programs(&config), 1);
+        config.build(&context).await.unwrap();
+        assert_eq!(
+            cached_programs(&config),
+            1,
+            "build() must not compile again"
+        );
+    }
+
+    #[tokio::test]
+    async fn build_does_not_reuse_a_program_bound_to_other_metrics_storage() {
+        let config = RemapConfig {
+            source: Some(".a = 1".to_string()),
+            ..Default::default()
+        };
+        let inputs = [("in".into(), schema::Definition::any())];
+        let context = TransformContext::default();
+        drop(config.outputs(&context, &inputs));
+
+        let other = TransformContext {
+            metrics_storage: vector_vrl_metrics::MetricsStorage::default(),
+            ..TransformContext::default()
+        };
+        config.build(&other).await.unwrap();
+        assert_eq!(cached_programs(&config), 2);
     }
 }

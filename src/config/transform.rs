@@ -239,6 +239,16 @@ pub trait TransformConfig: DynClone + NamedComponent + core::fmt::Debug + Send +
         input_definitions: &[(OutputId, schema::Definition)],
     ) -> Vec<TransformOutput>;
 
+    /// Precomputes whatever [`TransformConfig::outputs`] and [`TransformConfig::build`] would
+    /// otherwise compute lazily, so that the topology builder can run it for many transforms in
+    /// parallel. It must have no observable effect other than warming internal caches.
+    fn precompute(
+        &self,
+        _context: &TransformContext,
+        _input_definitions: &[(OutputId, schema::Definition)],
+    ) {
+    }
+
     /// Validates structural constraints on the transform configuration that do not require
     /// environment resources: reserved output names, duplicate route names, invalid sample
     /// rates, and similar config-level checks.

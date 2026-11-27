@@ -47,6 +47,7 @@ mod doesnt_reload;
 mod end_to_end;
 mod latency_metrics;
 mod panic;
+mod parallel_compile;
 #[cfg(all(
     feature = "sources-prometheus",
     feature = "sinks-prometheus",

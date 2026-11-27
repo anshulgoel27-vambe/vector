@@ -1,0 +1,93 @@
+//! The parallel pre-pass of the transform build must not change what gets built or reported.
+
+use std::collections::BTreeSet;
+
+use vector_lib::extra_context::ExtraContext;
+
+use crate::{
+    config::{Config, ConfigBuilder, ConfigDiff},
+    test_util::mock::{basic_sink, basic_source},
+    topology::builder::{TopologyPieces, TopologyPiecesBuilder},
+    transforms::remap::RemapConfig,
+};
+
+fn remap(source: &str) -> RemapConfig {
+    toml::from_str(&format!("source = '''{source}'''")).unwrap()
+}
+
+/// `chains` chains of two remaps each, with distinct program text per chain. The second remap of
+/// each chain listed in `broken` does not compile.
+fn config(chains: usize, broken: &[usize]) -> Config {
+    let mut builder = ConfigBuilder::default();
+    builder.add_source("in", basic_source().1);
+    for chain in 0..chains {
+        builder.add_transform(
+            format!("c{chain}_a"),
+            &["in"],
+            remap(&format!(".chain = {chain}\n.a = \"value-{chain}\"")),
+        );
+        let second = if broken.contains(&chain) {
+            format!(".b = {chain} +")
+        } else {
+            format!(".b = to_string!(.chain) + \"-{chain}\"")
+        };
+        builder.add_transform(
+            format!("c{chain}_b"),
+            &[&format!("c{chain}_a")],
+            remap(&second),
+        );
+        builder.add_sink(
+            format!("out{chain}"),
+            &[&format!("c{chain}_b")],
+            basic_sink(1).1,
+        );
+    }
+    builder.build().unwrap()
+}
+
+async fn build(config: &Config, threads: usize) -> Result<TopologyPieces, Vec<String>> {
+    let diff = ConfigDiff::initial(config);
+    TopologyPiecesBuilder::new(config, &diff)
+        .with_compile_threads(threads)
+        .with_extra_context(ExtraContext::default())
+        .build()
+        .await
+}
+
+fn shape(pieces: &TopologyPieces) -> (BTreeSet<String>, BTreeSet<String>) {
+    (
+        pieces.tasks.keys().map(ToString::to_string).collect(),
+        pieces.inputs.keys().map(ToString::to_string).collect(),
+    )
+}
+
+#[tokio::test]
+async fn parallel_and_sequential_builds_are_identical() {
+    let sequential = build(&config(12, &[]), 1).await.unwrap();
+    let parallel = build(&config(12, &[]), 4).await.unwrap();
+    assert_eq!(shape(&sequential), shape(&parallel));
+    assert!(shape(&parallel).0.contains("c11_b"));
+}
+
+#[tokio::test]
+async fn compile_errors_are_reported_identically() {
+    let sequential = build(&config(12, &[3, 9]), 1).await.err().unwrap();
+    let parallel = build(&config(12, &[3, 9]), 4).await.err().unwrap();
+    assert_eq!(sequential, parallel);
+    assert_eq!(parallel.len(), 2, "{parallel:?}");
+    assert!(
+        parallel[0].starts_with("Transform \"c3_b\""),
+        "{parallel:?}"
+    );
+    assert!(
+        parallel[1].starts_with("Transform \"c9_b\""),
+        "{parallel:?}"
+    );
+}
+
+#[tokio::test]
+async fn single_compile_error_among_many_is_reported() {
+    let errors = build(&config(16, &[7]), 8).await.err().unwrap();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("c7_b"), "{errors:?}");
+}

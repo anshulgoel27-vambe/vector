@@ -458,6 +458,8 @@ impl ComponentContainer for Config {
                 &TransformContext {
                     schema: self.schema,
                     enrichment_tables,
+                    // Must be the instance `build()` uses so that compiled programs are shared.
+                    metrics_storage: super::builder::METRICS_STORAGE.clone(),
                     ..Default::default()
                 },
                 input_definitions,
