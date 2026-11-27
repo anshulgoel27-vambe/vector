@@ -131,16 +131,37 @@ static TRANSFORM_CONCURRENCY_LIMIT: LazyLock<usize> = LazyLock::new(|| {
 
 const INTERNAL_SOURCES: [&str; 2] = ["internal_logs", "internal_metrics"];
 
-/// Number of threads used to precompile transforms. Defaults to the available parallelism and
-/// can be overridden with `VECTOR_TRANSFORM_BUILD_THREADS`; `1` disables the parallel pre-pass.
+/// Upper bound of the default number of precompile threads. In a container without a CPU limit
+/// `available_parallelism` reports the node's cores, which would oversubscribe the pod's share.
+const MAX_DEFAULT_COMPILE_THREADS: usize = 8;
+
+/// Number of threads used to precompile transforms. Defaults to the available parallelism capped
+/// at [`MAX_DEFAULT_COMPILE_THREADS`] and can be overridden with `VECTOR_TRANSFORM_BUILD_THREADS`
+/// (any value above 0, uncapped); `1` disables the parallel pre-pass.
 fn compile_parallelism() -> usize {
-    std::env::var("VECTOR_TRANSFORM_BUILD_THREADS")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .filter(|value| *value > 0)
-        .unwrap_or_else(|| {
-            std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
-        })
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    let value = std::env::var("VECTOR_TRANSFORM_BUILD_THREADS").ok();
+    let (threads, invalid) = resolve_compile_parallelism(value.as_deref(), cores);
+    if let Some(value) = invalid {
+        warn!(
+            message = "Ignoring invalid VECTOR_TRANSFORM_BUILD_THREADS, expected an integer above 0.",
+            %value,
+            threads,
+        );
+    }
+    threads
+}
+
+/// Returns the thread count and, when `value` is set but unusable, that value.
+fn resolve_compile_parallelism(value: Option<&str>, cores: usize) -> (usize, Option<&str>) {
+    let default = cores.clamp(1, MAX_DEFAULT_COMPILE_THREADS);
+    match value {
+        None => (default, None),
+        Some(raw) => match raw.trim().parse::<usize>() {
+            Ok(threads) if threads > 0 => (threads, None),
+            _ => (default, Some(raw)),
+        },
+    }
 }
 
 /// Stack size of the precompile workers. Compiling VRL recurses deeply on long `else if` ladders and
@@ -1570,5 +1591,33 @@ impl Runner {
         }
 
         Ok(TaskOutput::Transform)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_compile_parallelism;
+
+    #[test]
+    fn default_parallelism_is_capped() {
+        assert_eq!(resolve_compile_parallelism(None, 4), (4, None));
+        assert_eq!(resolve_compile_parallelism(None, 64), (8, None));
+        assert_eq!(resolve_compile_parallelism(None, 0), (1, None));
+    }
+
+    #[test]
+    fn explicit_parallelism_is_not_capped() {
+        assert_eq!(resolve_compile_parallelism(Some("32"), 4), (32, None));
+        assert_eq!(resolve_compile_parallelism(Some("1"), 4), (1, None));
+    }
+
+    #[test]
+    fn invalid_parallelism_falls_back_and_is_reported() {
+        assert_eq!(resolve_compile_parallelism(Some("0"), 64), (8, Some("0")));
+        assert_eq!(
+            resolve_compile_parallelism(Some("many"), 4),
+            (4, Some("many"))
+        );
+        assert_eq!(resolve_compile_parallelism(Some(""), 4), (4, Some("")));
     }
 }
